@@ -160,6 +160,6 @@ CREATE INDEX idx_rixo_mapping_auction_name ON rixo_mapping (auction_name(64));
 ```
 
 ### 6.4 Recommended Railway Config Overrides
-1. **MySQL Start Command:** Reduce `--innodb-buffer-pool-size=1G` → `--innodb-buffer-pool-size=256M` (still 6× larger than the entire 42.7 MB active working set, retaining a 100% cache hit ratio while freeing ~250 MB RAM).
+1. **MySQL Start Command:** Reduce `--innodb-buffer-pool-size=1G` → `--innodb-buffer-pool-size=512M` (instead of `256M`). **Memory vs. Performance Tradeoff:** While active InnoDB pages are ~43 MB today, `256M` can feel tighter under bursty full-table scans, temp/change-buffer activity, and multi-table joins. `512M` still cuts the 1 GB reservation in half while preserving ample headroom for fast reads and future growth — costing only **~$0.50–$1.50/mo** more in Railway RAM than `256M` (and $0 extra on your current $20/mo Pro floor).
 2. **`Automan2.0` (`application-prod.yml`):** Enforce `show-sql: false`, `format_sql: false`, `use_sql_comments: false`, `org.hibernate.SQL: WARN`, `BasicBinder: WARN` in code so prod never depends on manual Railway env overrides.
 3. **`Automan2.0` Resource Caps:** Keep 1 replica in Singapore; container limits at `2 GB RAM` / `2 vCPU` with balanced `JAVA_TOOL_OPTIONS=-Xmx1024m -Xms384m -Xss512k -XX:MaxMetaspaceSize=256m` (only after streaming Excel/ZIP exports in P3).
