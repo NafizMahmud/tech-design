@@ -115,3 +115,51 @@ For a **single-replica** deployment (recommended on Railway or AWS Lightsail):
   1. `authSessions` (`tokenHash -> AuthPrincipal`, TTL 5m, max 5,000, evict on logout/role change)
   2. Master reference tables (`carBrandMapping`, `rixoMapping`, `stockLocationMap`, `shippingChargeMap`, `masterMenu`, `rixoEmailMap`, TTL 30–60m, `@CacheEvict` on mutations)
 - **Add Redis only if/when** running multiple replicas or introducing background job queues (Coolify/Lightsail phase).
+
+---
+
+## 6. Live Railway Production Telemetry & Database Audit (`2026-12-30`)
+
+Collected directly via Railway MCP against `production` (`asia-southeast1-eqsg3a`, 1 replica each for `Automan2.0` and `MySQL`).
+
+### 6.1 Billing & Resource Reality
+| Metric | Live Value (`2026-12-23 → 2027-01-23`) |
+| :--- | :--- |
+| **Usage so far (22.4% of cycle)** | **$3.11** (projected **$7.93/mo** total usage) |
+| **Current Plan & Invoices** | **Pro Plan ($20.00/mo minimum)** — last 3 invoices were `$20.00` flat |
+| **`Automan2.0` RAM / CPU (7d)** | **~849 MB** steady (peak **1.55 GB** on Dec 23 deploy), **0.0017 vCPU** avg (<0.2%) |
+| **`MySQL` RAM / CPU (7d)** | **~520 MB** steady, **0.0065 vCPU** avg (<1%) |
+| **MySQL Buffer Pool** | Allocated **`1 GB`** (`--innodb-buffer-pool-size=1G`), **only 3.98% (42.7 MB) used** (100% cache hit ratio) |
+
+> **Cost Note:** Consolidating to 1 replica in Singapore already reduced raw usage to **~$7.93/mo**. The $20/mo invoice is purely the Pro plan minimum (~$12/mo unused credit). Migrating *only* Automan to AWS Lightsail + Managed DB (~$25–$35/mo) would cost **more** than Railway today unless shared across multiple projects or required for Tokyo latency / PITR.
+
+### 6.2 Live MySQL Efficiency & Schema Audit (`uptime: 68.7 days`)
+- **Table Scan Ratio:** **99.28%** (`381,022,403` rows read across `14,539,652` queries; `215` full joins; `531` sort-merge passes; `4.13 GB` sent over internal network).
+- **Zero Secondary Indexes on `rixo_mapping`:** `2,582` rows, `indexBytes: 0` — every lookup scans the entire table. *(Note: `purchase_vehicle_overrides` also shows `indexBytes: 0`, which is expected because `purchase_id` is its clustered InnoDB primary key.)*
+- **10 Safe Redundant Duplicate Indexes Detected** (overhead on every write + wasted index space, including `2 MB` on `purchase_cost_lines` and 3 identical indexes on `clients.client_number`).
+
+### 6.3 Ready-to-Run Flyway Migration SQL (Index Cleanup + `rixo_mapping` Indexes)
+> **Important:** On `clients`, keep `uk_client_number` (unique constraint) and drop only the two extra duplicates (`client_number` and `idx_client_number`). Wrap each statement in an `information_schema.statistics` existence check (matching `V93`/`V94`) so the migration is idempotent across staging and production.
+
+```sql
+-- Drop redundant leftmost-prefix / duplicate indexes (verified via Railway audit-database)
+ALTER TABLE clients             DROP INDEX client_number;                  -- covered by uk_client_number
+ALTER TABLE clients             DROP INDEX idx_client_number;              -- covered by uk_client_number
+ALTER TABLE events              DROP INDEX idx_event_client_id;            -- covered by idx_events_client_invoice (client_id, invoice_number)
+ALTER TABLE pending_signups     DROP INDEX idx_pending_signups_token;      -- covered by verification_token
+ALTER TABLE purchase_cost_lines DROP INDEX idx_pcl_purchase_id;            -- 2 MB; covered by uk_pcl_purchase_cost (purchase_id, cost_code)
+ALTER TABLE purchase_media      DROP INDEX idx_purchase_media_purchase_id; -- 176 KB; covered by idx_purchase_media_purchase_sort (purchase_id, sort_order)
+ALTER TABLE rixo_email_map      DROP INDEX idx_rixo_email_map_company;     -- covered by uk_rixo_email_map_company_email (rixo_company, email)
+ALTER TABLE shipping_charge_map DROP INDEX idx_shipping_charge_stock;      -- covered by uk_shipping_charge_stock_cars (stock_location, cars_per_container)
+ALTER TABLE stock_location_map  DROP INDEX idx_stock_location_map_stock;   -- covered by uk_stock_location_map_stock
+ALTER TABLE users               DROP INDEX idx_users_email;                -- covered by email
+
+-- Add missing secondary indexes on rixo_mapping (2,582 rows, currently 0 secondary indexes)
+CREATE INDEX idx_rixo_mapping_lookup       ON rixo_mapping (stock_location(64), rixo_company(64), auction_name(64));
+CREATE INDEX idx_rixo_mapping_auction_name ON rixo_mapping (auction_name(64));
+```
+
+### 6.4 Recommended Railway Config Overrides
+1. **MySQL Start Command:** Reduce `--innodb-buffer-pool-size=1G` → `--innodb-buffer-pool-size=256M` (still 6× larger than the entire 42.7 MB active working set, retaining a 100% cache hit ratio while freeing ~250 MB RAM).
+2. **`Automan2.0` (`application-prod.yml`):** Enforce `show-sql: false`, `format_sql: false`, `use_sql_comments: false`, `org.hibernate.SQL: WARN`, `BasicBinder: WARN` in code so prod never depends on manual Railway env overrides.
+3. **`Automan2.0` Resource Caps:** Keep 1 replica in Singapore; container limits at `2 GB RAM` / `2 vCPU` with balanced `JAVA_TOOL_OPTIONS=-Xmx1024m -Xms384m -Xss512k -XX:MaxMetaspaceSize=256m` (only after streaming Excel/ZIP exports in P3).
